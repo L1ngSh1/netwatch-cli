@@ -73,7 +73,7 @@ python --version
 
 ```powershell
 # 1.clone项目并进入文件夹
-git clone https://github.com/yangyuze-06/netwatch-cli.git
+git clone https://github.com/L1ngSh1/netwatch-cli.git
 cd netwatch-cli
 
 # 2.创建虚拟环境
