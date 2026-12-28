@@ -19,6 +19,7 @@ class SpeedtestCnResult:
     location: str | None = None
     raw_text: str | None = None
     error: str | None = None
+    warning: str | None = None
     debug_screenshot_path: str | None = None
 
     @property
@@ -47,7 +48,26 @@ JITTER_ALIASES = ("抖动", "jitter")
 SERVER_ALIASES = ("测速点", "测试点", "服务器", "server")
 LOCATION_ALIASES = ("位置", "地区", "运营商", "isp", "location")
 ALL_METRIC_ALIASES = DOWNLOAD_ALIASES + UPLOAD_ALIASES + PING_ALIASES + JITTER_ALIASES
-NUMBER_RE = re.compile(r"(?<![\w.])(\d+(?:\.\d+)?)(?![\w.])")
+BANDWIDTH_UNIT = r"[kmg]b(?:ps|\s*/\s*s)"
+ANY_UNIT = rf"(?:{BANDWIDTH_UNIT}|ms)(?![a-z])"
+ANY_UNIT_RE = re.compile(rf"(?<![a-z]){ANY_UNIT}", re.IGNORECASE)
+ATTACHED_UNIT_RE = re.compile(rf"\W*({ANY_UNIT})", re.IGNORECASE)
+# A number may touch its own unit ("95.3Mbps", "7ms") but not other text ("5G", "v1.2").
+NUMBER_RE = re.compile(
+    rf"(?<![\w.])(\d+(?:\.\d+)?)(?=(?:{BANDWIDTH_UNIT}|ms)(?!\w)|(?![\w.]))",
+    re.IGNORECASE,
+)
+MBPS_PER_UNIT_PREFIX = {"K": 0.001, "M": 1, "G": 1000}
+_SPEED_WORDS = "|".join(DOWNLOAD_ALIASES + UPLOAD_ALIASES)
+_LATENCY_WORDS = "|".join(PING_ALIASES + JITTER_ALIASES + ("latency",))
+# "下载时延" or "Ping 下载" is latency under load: neither a speed nor the idle ping.
+LOADED_LATENCY_RE = re.compile(
+    rf"(?:{_SPEED_WORDS})[\s:/(]*(?:{_LATENCY_WORDS})|(?:{_LATENCY_WORDS})[\s:/(]*(?:{_SPEED_WORDS})",
+    re.IGNORECASE,
+)
+METRIC_LINE_WORDS_RE = re.compile(
+    rf"{_SPEED_WORDS}|{_LATENCY_WORDS}|速度|速率|speed|{ANY_UNIT}", re.IGNORECASE
+)
 INVALID_METADATA_VALUES = {
     "",
     ">",
@@ -146,48 +166,84 @@ def split_clean_lines(text: str) -> list[str]:
 
 def parse_metric(lines: list[str], aliases: tuple[str, ...], *, bandwidth: bool) -> ParsedMetric:
     """Parse a metric from same-line or label-then-value-line page text."""
-    for index, line in enumerate(lines):
-        if not contains_alias(line, aliases):
+    labels = [
+        index
+        for index, line in enumerate(lines)
+        if contains_alias(line, aliases) and not LOADED_LATENCY_RE.search(line)
+    ]
+    # Adverts and menu entries mention 下载/上传 too: use them only if the page has no plain
+    # label, so that they never stand in for a measurement that is still pending.
+    plain_labels = [index for index in labels if is_plain_metric_line(lines[index])]
+    for label_index in plain_labels or labels:
+        value_index, match = find_metric_value(lines, label_index, bandwidth=bandwidth)
+        if match is None:
             continue
-        value = parse_number_from_line(line)
-        if value is not None:
-            return ParsedMetric(convert_metric_unit(value, line, bandwidth=bandwidth), index)
-        next_index, next_line = find_next_value_line(lines, index + 1)
-        if next_line is not None:
-            next_value = parse_number_from_line(next_line)
-            if next_value is not None:
-                unit_context = f"{line} {next_line}"
-                return ParsedMetric(convert_metric_unit(next_value, unit_context, bandwidth=bandwidth), next_index)
+        unit = find_value_unit(lines, label_index, value_index, match)
+        if unit is not None and is_bandwidth_unit(unit) != bandwidth:
+            continue
+        value = float(match.group(1))
+        return ParsedMetric(value * mbps_per_unit(unit) if bandwidth else value, value_index)
     return ParsedMetric(None, None)
 
 
-def find_next_value_line(lines: list[str], start_index: int) -> tuple[int | None, str | None]:
-    """Find a nearby numeric line after a metric label."""
-    for index in range(start_index, min(start_index + 4, len(lines))):
-        line = lines[index]
-        if contains_alias(line, ALL_METRIC_ALIASES):
-            return None, None
-        if parse_number_from_line(line) is not None:
-            return index, line
-    return None, None
+def is_plain_metric_line(line: str) -> bool:
+    """Return True when a line holds only metric labels, numbers, and units, not a sentence."""
+    return re.search(r"[^\W\d_]", METRIC_LINE_WORDS_RE.sub(" ", line)) is None
 
 
-def parse_number_from_line(line: str) -> float | None:
-    """Return the first decimal number found in a line."""
-    match = NUMBER_RE.search(line.replace(",", ""))
-    if not match:
-        return None
-    try:
-        return float(match.group(1))
-    except ValueError:
-        return None
+def find_metric_value(
+    lines: list[str], label_index: int, *, bandwidth: bool
+) -> tuple[int, re.Match[str] | None]:
+    """Find a metric's number on its label line or on one of the next few lines."""
+    for index in range(label_index, min(label_index + 5, len(lines))):
+        if index > label_index and contains_alias(lines[index], ALL_METRIC_ALIASES):
+            break
+        match = find_number(lines[index], bandwidth=bandwidth)
+        if match is not None:
+            return index, match
+    return label_index, None
 
 
-def convert_metric_unit(value: float, unit_context: str, *, bandwidth: bool) -> float:
-    """Convert MB/s bandwidth values to Mbps; keep Mbps and ms values unchanged."""
-    if bandwidth and re.search(r"\bMB\s*/\s*s\b", unit_context, flags=re.IGNORECASE):
-        return value * 8
-    return value
+def find_number(line: str, *, bandwidth: bool) -> re.Match[str] | None:
+    """Match the first number not marked as the other kind of metric, ignoring thousands separators."""
+    for match in NUMBER_RE.finditer(line.replace(",", "")):
+        unit = attached_unit(match)
+        if unit is None or is_bandwidth_unit(unit) == bandwidth:
+            return match
+    return None
+
+
+def attached_unit(match: re.Match[str]) -> str | None:
+    """Return the unit written directly after a number."""
+    unit = ATTACHED_UNIT_RE.match(match.string, match.end())
+    return unit.group(1) if unit else None
+
+
+def find_value_unit(lines: list[str], label_index: int, value_index: int, match: re.Match[str]) -> str | None:
+    """Return a value's unit: directly after it, before it, in its label, or on the line below."""
+    unit = attached_unit(match)
+    if unit is not None:
+        return unit
+    for text in (match.string[: match.start()], *lines[label_index:value_index]):
+        labelled = ANY_UNIT_RE.search(text)
+        if labelled:
+            return labelled.group()
+    next_line = lines[value_index + 1] if value_index + 1 < len(lines) else ""
+    return next_line if ANY_UNIT_RE.fullmatch(next_line) else None
+
+
+def is_bandwidth_unit(unit: str) -> bool:
+    """Return False for the only other unit on the page, milliseconds."""
+    return unit.lower() != "ms"
+
+
+def mbps_per_unit(unit: str | None) -> float:
+    """Return the Mbps multiplier. Case matters: Mb/s is megabits, MB/s is megabytes."""
+    if unit is None:
+        return 1
+    # All-caps "MBPS" is styled Mbps, not megabytes.
+    is_bytes = unit[1] == "B" and not unit.endswith("PS")
+    return MBPS_PER_UNIT_PREFIX[unit[0].upper()] * (8 if is_bytes else 1)
 
 
 def parse_labeled_value(lines: list[str], aliases: tuple[str, ...]) -> str | None:

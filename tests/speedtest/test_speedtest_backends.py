@@ -1,5 +1,11 @@
+import io
 import subprocess
 import platform
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from rich.console import Console
 
 from netwatch.speedtest.backends.models import SpeedtestResult
 from netwatch.speedtest.backends import librespeed_cli, ookla_cli
@@ -210,6 +216,97 @@ def test_librespeed_subprocess_failure_does_not_traceback(monkeypatch) -> None:
 
     assert result.backend == "librespeed-cli"
     assert result.error == "failed"
+
+
+def test_librespeed_failure_runs_once_and_keeps_the_real_reason(monkeypatch) -> None:
+    """The CLI has no -f flag: retrying with it replaced every reason with a usage error."""
+    commands = []
+    monkeypatch.setattr(librespeed_cli, "is_available", lambda: True)
+
+    def fail(command, **kwargs):
+        commands.append(command)
+        if "-f" in command:
+            raise subprocess.CalledProcessError(1, command, output="Incorrect Usage", stderr="Terminated due to error\n")
+        raise subprocess.CalledProcessError(
+            1, command, output="", stderr="Error when fetching server list: no such file\nTerminated due to error\n"
+        )
+
+    monkeypatch.setattr(librespeed_cli.subprocess, "run", fail)
+
+    result = librespeed_cli.run_speedtest(local_json_path="/tmp/servers.json")
+
+    assert result.error is not None
+    assert result.error.startswith("Error when fetching server list: no such file")
+    assert commands == [["librespeed-cli", "--local-json", "/tmp/servers.json", "--json"]]
+
+
+def capture_librespeed_command(monkeypatch, local_json_path) -> list[str]:
+    commands = []
+
+    class Completed:
+        stdout = '{"download": 100}'
+
+    monkeypatch.setattr(librespeed_cli, "is_available", lambda: True)
+    monkeypatch.setattr(librespeed_cli, "run_command", lambda command: commands.append(command) or Completed())
+    assert librespeed_cli.run_speedtest(local_json_path=local_json_path).error is None
+    return commands[0]
+
+
+def test_librespeed_local_json_expands_home_directory(monkeypatch) -> None:
+    command = capture_librespeed_command(monkeypatch, "~/servers.json")
+
+    assert Path(command[2]) == Path.home() / "servers.json"
+
+
+def test_librespeed_local_json_without_home_prefix_is_passed_unchanged(monkeypatch) -> None:
+    """Rewriting separators would change every path on Windows."""
+    command = capture_librespeed_command(monkeypatch, "./lists//servers.json")
+
+    assert command[2] == "./lists//servers.json"
+
+
+def test_librespeed_unknown_home_user_is_left_to_the_cli(monkeypatch) -> None:
+    command = capture_librespeed_command(monkeypatch, "~netwatch_no_such_user/servers.json")
+
+    assert command[2].endswith("servers.json")
+
+
+def test_librespeed_menu_reports_unknown_home_user_as_missing_file(monkeypatch) -> None:
+    from netwatch.cli_modules import speedtest as cli_mod
+
+    monkeypatch.setattr(cli_mod, "console", Console(file=io.StringIO(), width=200))
+
+    assert cli_mod.validate_local_json_path("~netwatch_no_such_user/servers.json") is False
+    assert "文件不存在" in cli_mod.console.file.getvalue()
+
+
+BRACKETED_ERRORS = [
+    "open /Users/me/servers [work].json: no such file",
+    'Get "http://[fe80::1]/s.json": connection refused',
+    "open /tmp/a[/b].json: no such file",
+]
+
+
+@pytest.mark.parametrize("error", BRACKETED_ERRORS)
+@pytest.mark.parametrize("screen", ["result", "proxy exit", "auto selection"])
+def test_backend_errors_are_printed_literally(monkeypatch, screen, error) -> None:
+    from netwatch.cli_modules import speedtest as cli_mod
+
+    failed = SpeedtestResult(backend="librespeed-cli", error=error)
+    monkeypatch.setattr(cli_mod, "console", Console(file=io.StringIO(), width=300))
+    if screen == "result":
+        cli_mod.print_speedtest_result(failed)
+    elif screen == "proxy exit":
+        exit_info = SimpleNamespace(ip=None, country=None, region=None, city=None, org=None, error=None)
+        monkeypatch.setattr(cli_mod, "probe_exit_ip", lambda: exit_info)
+        monkeypatch.setattr(cli_mod.time, "sleep", lambda seconds: None)
+        monkeypatch.setattr(cli_mod, "run_best_speedtest", lambda use_interface: failed)
+        cli_mod.show_proxy_exit_speedtest()
+    else:
+        monkeypatch.setattr(cli_mod, "run_speedtest_with_backend", lambda *args, **kwargs: failed)
+        cli_mod.auto_test_keyword_servers([{"id": "1"}], interface=None)
+
+    assert error in cli_mod.console.file.getvalue()
 
 
 def test_librespeed_called_process_error_is_friendly() -> None:

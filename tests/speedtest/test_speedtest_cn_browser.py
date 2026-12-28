@@ -194,6 +194,7 @@ def test_browser_automation_parses_mock_body_text(monkeypatch) -> None:
         ]
     )
     manager = install_fake_playwright(monkeypatch, page)
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda seconds: None)
 
     result = browser_mod.run_speedtest_cn_browser_automation(
         BrowserAutomationOptions(headless=True, timeout_seconds=3)
@@ -212,6 +213,7 @@ def test_browser_automation_parses_mock_body_text(monkeypatch) -> None:
 def test_browser_automation_emits_event_driven_progress(monkeypatch) -> None:
     page = FakePage(["Download 10 Mbps\nUpload 2 Mbps\nPing 8 ms"])
     install_fake_playwright(monkeypatch, page)
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda seconds: None)
     progress_messages = []
 
     result = browser_mod.run_speedtest_cn_browser_automation(
@@ -259,6 +261,115 @@ def test_browser_automation_emits_result_field_progress_once(monkeypatch) -> Non
     assert progress_messages[-1] == "测速完成，正在生成结果..."
 
 
+def reading(download, upload, ping=8) -> str:
+    return f"Ping {ping} ms\nDownload {download} Mbps\nUpload {upload} Mbps"
+
+
+def run_with_fake_clock(monkeypatch, page, timeout_seconds=90):
+    """Advance time only through the poll interval, so timeouts are deterministic."""
+    install_fake_playwright(monkeypatch, page)
+    clock = {"now": 0.0}
+    monkeypatch.setattr(browser_mod.time, "monotonic", lambda: clock["now"])
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda seconds: clock.update(now=clock["now"] + seconds))
+    messages = []
+    result = browser_mod.run_speedtest_cn_browser_automation(
+        BrowserAutomationOptions(timeout_seconds=timeout_seconds), progress_callback=messages.append
+    )
+    return result, messages
+
+
+def test_browser_automation_waits_until_live_readings_stop_changing(monkeypatch) -> None:
+    page = FakePage(
+        [
+            reading(410, "--"),
+            reading(930, "0.00"),
+            reading(930, 3.2),
+            reading(930, 61),
+            reading(930, 61),  # A brief plateau is not completion.
+            reading(930, 98),
+        ]
+    )
+
+    result, messages = run_with_fake_clock(monkeypatch, page)
+
+    assert result.error is None
+    assert (result.download_mbps, result.upload_mbps) == (930, 98)
+    assert messages[-1] == "测速完成，正在生成结果..."
+
+
+def test_browser_automation_missing_reading_restarts_stability_check(monkeypatch) -> None:
+    page = FakePage([reading(930, 61), reading(930, 61), "Ping 8 ms", reading(930, 61), reading(930, 98)])
+
+    result, _ = run_with_fake_clock(monkeypatch, page)
+
+    assert result.error is None
+    assert result.upload_mbps == 98
+
+
+def test_browser_automation_never_reports_zero_placeholders_as_a_result(monkeypatch) -> None:
+    result, messages = run_with_fake_clock(monkeypatch, FakePage([reading("0.00", "0.00", ping=0)]))
+
+    assert result.error is not None
+    assert "测速未完成" in result.error
+    assert result.download_mbps is None
+    assert "测速完成，正在生成结果..." not in messages
+
+
+def test_browser_automation_still_changing_at_timeout_is_not_a_result(monkeypatch) -> None:
+    page = FakePage([reading(930, upload) for upload in range(1, 60)])
+
+    result, messages = run_with_fake_clock(monkeypatch, page)
+
+    assert result.error is not None
+    assert "仍在变化" in result.error
+    assert result.upload_mbps is None
+    assert "测速完成，正在生成结果..." not in messages
+
+
+def test_browser_automation_keeps_finished_readings_when_the_page_replaces_them(monkeypatch) -> None:
+    page = FakePage([reading(930, 60), reading(930, 98), reading(930, 98), "分享结果\n重新测速"])
+
+    result, _ = run_with_fake_clock(monkeypatch, page)
+
+    assert result.error is None
+    assert (result.download_mbps, result.upload_mbps, result.ping_ms) == (930, 98, 8)
+    assert "未完全确认" in result.warning
+    assert page.body_reads < 10  # The user must not wait out the whole timeout.
+
+
+def test_browser_automation_keeps_readings_that_settle_just_before_timeout(monkeypatch) -> None:
+    page = FakePage([reading(930, upload) for upload in range(1, 44)] + [reading(930, 98)])
+
+    result, _ = run_with_fake_clock(monkeypatch, page)
+
+    assert result.error is None
+    assert result.upload_mbps == 98
+    assert "未完全确认" in result.warning
+
+
+def test_browser_automation_single_sighting_is_not_enough(monkeypatch) -> None:
+    result, _ = run_with_fake_clock(monkeypatch, FakePage([reading(930, 98), "分享结果"]))
+
+    assert result.error is not None
+    assert result.upload_mbps is None
+
+
+def test_browser_automation_outdated_plateau_is_not_returned_at_timeout(monkeypatch) -> None:
+    page = FakePage([reading(930, 61)] * 2 + [reading(930, upload) for upload in range(100, 160)])
+
+    result, _ = run_with_fake_clock(monkeypatch, page)
+
+    assert result.error is not None
+    assert result.upload_mbps is None
+
+
+def test_browser_automation_confirmed_result_has_no_warning(monkeypatch) -> None:
+    result, _ = run_with_fake_clock(monkeypatch, FakePage([reading(930, 98)]))
+
+    assert result.error is None
+    assert result.warning is None
+
+
 def test_browser_automation_failure_does_not_emit_complete_progress(monkeypatch) -> None:
     page = FakePage(["下载 1 Mbps"])
     install_fake_playwright(monkeypatch, page)
@@ -276,6 +387,7 @@ def test_browser_automation_failure_does_not_emit_complete_progress(monkeypatch)
 def test_browser_automation_context_uses_desktop_locale_headers(monkeypatch) -> None:
     page = FakePage(["Download 10 Mbps\nUpload 2 Mbps\nPing 8 ms"])
     manager = install_fake_playwright(monkeypatch, page)
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda seconds: None)
 
     result = browser_mod.run_speedtest_cn_browser_automation(
         BrowserAutomationOptions(headless=True, timeout_seconds=3)
@@ -326,6 +438,7 @@ def test_dismiss_speedtest_cn_prompts_missing_buttons_does_not_raise() -> None:
 def test_browser_automation_dismisses_prompts_before_and_after_speedtest_click(monkeypatch) -> None:
     page = FakePage(["Download 10 Mbps\nUpload 2 Mbps\nPing 8 ms"])
     install_fake_playwright(monkeypatch, page)
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda seconds: None)
     dismiss_calls = []
 
     def fake_dismiss(prompt_page):
@@ -344,6 +457,7 @@ def test_browser_automation_dismisses_prompts_before_and_after_speedtest_click(m
 def test_browser_automation_launches_visible_browser_when_headless_false(monkeypatch) -> None:
     page = FakePage(["Download 10 Mbps\nUpload 2 Mbps\nPing 8 ms"])
     manager = install_fake_playwright(monkeypatch, page)
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda seconds: None)
 
     result = browser_mod.run_speedtest_cn_browser_automation(
         BrowserAutomationOptions(headless=False, timeout_seconds=3)
@@ -382,6 +496,7 @@ def test_headless_http2_error_retries_once_with_headless_args(monkeypatch) -> No
         goto_errors=[Exception("Page.goto: net::ERR_HTTP2_PROTOCOL_ERROR"), None],
     )
     manager = install_fake_playwright(monkeypatch, page)
+    monkeypatch.setattr(browser_mod.time, "sleep", lambda seconds: None)
 
     result = browser_mod.run_speedtest_cn_browser_automation(
         BrowserAutomationOptions(headless=True, timeout_seconds=3)

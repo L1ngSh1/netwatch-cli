@@ -30,6 +30,11 @@ HEADLESS_HTTP2_RETRY_ARGS = [
     "--disable-http2",
     "--disable-blink-features=AutomationControlled",
 ]
+RESULT_POLL_SECONDS = 2
+# The page updates its readings live, so a value is final only once it stops moving.
+STABLE_READINGS_REQUIRED = 3
+UNSETTLED_RESULT_ERROR = "下载/上传读数仍为 0 或仍在变化，无法确认测速已结束。"
+UNCONFIRMED_RESULT_WARNING = "读数未完全确认：结果在页面上停留的时间太短，可能与最终值略有出入。"
 PLAYWRIGHT_INSTALL_HINT = (
     "Playwright is not installed.\n"
     "Install with:\n"
@@ -53,6 +58,45 @@ class BrowserAutomationOptions:
     headless: bool = True
     timeout_seconds: int = 90
     debug_screenshot: bool = False
+
+
+@dataclass
+class ReadingHistory:
+    """Decide from successive polls whether the page's live readings are final."""
+
+    latest: SpeedtestCnResult | None = None
+    sightings: int = 0  # Polls that showed the latest reading.
+    consecutive: int = 0  # The same, counted without a gap.
+    missing: int = 0  # Polls since any reading was last shown.
+
+    def add(self, result: SpeedtestCnResult) -> None:
+        """Record one poll."""
+        reading = get_measured_reading(result)
+        if reading is None:
+            self.consecutive = 0
+            self.missing += 1
+            return
+        if self.latest is None or reading != get_measured_reading(self.latest):
+            self.sightings = self.consecutive = 0
+        self.latest = result
+        self.sightings += 1
+        self.consecutive += 1
+        self.missing = 0
+
+    @property
+    def is_confirmed(self) -> bool:
+        """Return True once the latest reading has stood still long enough."""
+        return self.consecutive >= STABLE_READINGS_REQUIRED
+
+    @property
+    def is_usable(self) -> bool:
+        """Return True when the latest reading was seen more than once, so it was not mid-change."""
+        return self.sightings >= 2
+
+    @property
+    def has_ended(self) -> bool:
+        """Return True when more polling would not improve the result."""
+        return self.is_confirmed or (self.is_usable and self.missing >= STABLE_READINGS_REQUIRED)
 
 
 def is_playwright_available() -> bool:
@@ -115,6 +159,7 @@ def run_speedtest_cn_browser_attempt(
     last_text = ""
     last_parse_error = "DOM 文本无法解析。"
     detected_fields: set[str] = set()
+    readings = ReadingHistory()
 
     try:
         with sync_playwright() as playwright:
@@ -167,16 +212,23 @@ def run_speedtest_cn_browser_attempt(
                 last_text = get_body_text(page)
                 check_page_verification(page)
                 parsed = parse_speedtest_cn_text(last_text)
-                last_parse_error = parsed.error or last_parse_error
+                last_parse_error = parsed.error or UNSETTLED_RESULT_ERROR
                 emit_result_field_progress(progress_callback, parsed, detected_fields)
-                if parsed.download_mbps is not None and parsed.upload_mbps is not None and parsed.ping_ms is not None:
-                    screenshot_path = save_debug_screenshot(page, options.debug_screenshot)
-                    parsed.debug_screenshot_path = screenshot_path
-                    emit_progress(progress_callback, "测速完成，正在生成结果...")
-                    return parsed
-                time.sleep(2)
+                readings.add(parsed)
+                if readings.has_ended:
+                    break
+                time.sleep(RESULT_POLL_SECONDS)
 
             screenshot_path = save_debug_screenshot(page, options.debug_screenshot)
+            if readings.latest is not None and readings.is_usable:
+                result = readings.latest
+                result.debug_screenshot_path = screenshot_path
+                if readings.is_confirmed:
+                    emit_progress(progress_callback, "测速完成，正在生成结果...")
+                else:
+                    result.warning = UNCONFIRMED_RESULT_WARNING
+                    emit_progress(progress_callback, "读数未完全确认，正在生成结果...")
+                return result
             return SpeedtestCnResult(
                 raw_text=last_text,
                 error=append_screenshot_path(
@@ -210,6 +262,13 @@ def run_speedtest_cn_browser_attempt(
     finally:
         close_quietly(context)
         close_quietly(browser)
+
+
+def get_measured_reading(result: SpeedtestCnResult) -> tuple[float, float] | None:
+    """Return download/upload once every field is present and neither is a zero placeholder."""
+    if result.ping_ms is None or not result.download_mbps or not result.upload_mbps:
+        return None
+    return result.download_mbps, result.upload_mbps
 
 
 def is_http2_protocol_error(message: str | None) -> bool:
