@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import subprocess
 from typing import Any
@@ -29,59 +30,46 @@ def run_speedtest(
     if server_json_url and local_json_path:
         return SpeedtestResult(backend=BACKEND_NAME, error="server_json_url 和 local_json_path 只能二选一。")
 
-    commands = build_commands(
-        server_json_url=server_json_url,
-        local_json_path=local_json_path,
-        duration=duration,
-        source_ip=source_ip,
+    result = run_command(
+        build_command(
+            server_json_url=server_json_url,
+            local_json_path=local_json_path,
+            duration=duration,
+            source_ip=source_ip,
+        )
     )
-    last_error: SpeedtestResult | None = None
-
-    for command in commands:
-        result = run_command(command)
-        if isinstance(result, SpeedtestResult):
-            last_error = result
-            continue
-        raw_output = (result.stdout or "").strip() or (result.stderr or "").strip()
-        try:
-            return parse_librespeed_result(json.loads(raw_output))
-        except json.JSONDecodeError as exc:
-            last_error = SpeedtestResult(
-                backend=BACKEND_NAME,
-                raw=raw_output,
-                error=f"无法解析 LibreSpeed CLI JSON：{exc}",
-            )
-        except (TypeError, ValueError) as exc:
-            last_error = SpeedtestResult(
-                backend=BACKEND_NAME,
-                raw=raw_output,
-                error=str(exc),
-            )
-            continue
-
-    if last_error is not None:
-        return last_error
-    return SpeedtestResult(backend=BACKEND_NAME, error="当前 librespeed-cli 版本无法输出可解析 JSON。")
+    if isinstance(result, SpeedtestResult):
+        return result
+    raw_output = (result.stdout or "").strip() or (result.stderr or "").strip()
+    try:
+        return parse_librespeed_result(json.loads(raw_output))
+    except json.JSONDecodeError as exc:
+        error = f"无法解析 LibreSpeed CLI JSON：{exc}"
+    except (TypeError, ValueError) as exc:
+        error = str(exc)
+    return SpeedtestResult(backend=BACKEND_NAME, raw=raw_output, error=error)
 
 
-def build_commands(
+def build_command(
     *,
     server_json_url: str | None = None,
     local_json_path: str | None = None,
     duration: int | None = None,
     source_ip: str | None = None,
-) -> list[list[str]]:
-    """Build LibreSpeed CLI command variants."""
-    base = ["librespeed-cli"]
+) -> list[str]:
+    """Build the LibreSpeed CLI command."""
+    command = ["librespeed-cli"]
     if server_json_url:
-        base.extend(["--server-json", server_json_url])
+        command.extend(["--server-json", server_json_url])
     if local_json_path:
-        base.extend(["--local-json", local_json_path])
+        # No shell expands "~" for us. Unlike Path.expanduser(), this neither raises for an
+        # unknown user nor rewrites separators.
+        command.extend(["--local-json", os.path.expanduser(local_json_path)])
     if duration is not None:
-        base.extend(["--duration", str(duration)])
+        command.extend(["--duration", str(duration)])
     if source_ip:
-        base.extend(["--source", source_ip])
-    return [base + ["--json"], base + ["-f", "json"]]
+        command.extend(["--source", source_ip])
+    return [*command, "--json"]
 
 
 def run_command(command: list[str]) -> subprocess.CompletedProcess[str] | SpeedtestResult:

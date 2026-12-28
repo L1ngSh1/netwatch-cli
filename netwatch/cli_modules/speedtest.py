@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, Prompt
 from rich.table import Table
@@ -42,6 +44,7 @@ from netwatch.speedtest.runner import (
     get_selection_details,
     get_speedtest_quality_details,
     list_ookla_speedtest_servers,
+    remember_successful_result,
     run_best_speedtest,
     run_configured_speedtest,
     run_librespeed_custom_speedtest,
@@ -156,7 +159,7 @@ def _print_unavailable_diagnostics(result: SpeedtestResult, *, require_measureme
 def print_speedtest_result_table(result: SpeedtestResult) -> None:
     """Print the basic speedtest result table and minimal extra info."""
     if result.error:
-        console.print(f"[red]{result.error}[/red]")
+        console.print(f"[red]{escape(result.error)}[/red]")
         if result.backend == "none" or "Official Ookla CLI is not installed" in result.error:
             console.print("[yellow]推荐安装官方 Ookla CLI：[/yellow]")
             console.print(f"[bold]{get_ookla_install_hint()}[/bold]")
@@ -292,7 +295,7 @@ def show_proxy_exit_speedtest() -> None:
         return
 
     if result.error:
-        console.print(f"[red]当前出口测速失败：{compact_error(result.error)}[/red]")
+        console.print(f"[red]当前出口测速失败：{escape(compact_error(result.error))}[/red]")
         console.print("[yellow]可尝试：关闭/切换代理，或使用高级功能里的通用测速诊断。[/yellow]")
         return
     if _print_unavailable_diagnostics(result, require_measurements=True):
@@ -479,7 +482,7 @@ def auto_test_keyword_servers(servers: list[dict], *, interface: str | None) -> 
         if result is None:
             return
         if result.error:
-            console.print(f"[yellow]server id {server_id} 测试失败：{result.error}[/yellow]")
+            console.print(f"[yellow]server id {server_id} 测试失败：{escape(result.error)}[/yellow]")
             continue
         if best_result is None or (result.download_mbps or 0) > (best_result.download_mbps or 0):
             best_result = result
@@ -488,6 +491,8 @@ def auto_test_keyword_servers(servers: list[dict], *, interface: str | None) -> 
         console.print("[yellow]候选服务器测速均失败，请换关键词或换 interface 后重试。[/yellow]")
         return
 
+    # Each candidate overwrote the latest result; saving must refer to the one shown.
+    remember_successful_result(best_result)
     console.print("[green]推荐结果如下：[/green]")
     _print_speedtest_result(best_result)
 
@@ -647,6 +652,8 @@ def print_speedtest_cn_browser_result(result: SpeedtestCnResult) -> None:
         format_bandwidth(result.upload_mbps, result.upload_MBps),
     )
     console.print(table)
+    if result.warning:
+        console.print(f"[yellow]{result.warning}[/yellow]")
     console.print("[dim]来源：speedtest.cn 浏览器自动化实验结果，非官方 API。[/dim]")
 
 
@@ -718,6 +725,8 @@ def print_main_speedtest_cn_result(result: SpeedtestCnResult) -> None:
         format_bandwidth(result.upload_mbps, result.upload_MBps),
     )
     console.print(table)
+    if result.warning:
+        console.print(f"[yellow]{result.warning}[/yellow]")
     console.print("[dim]来源：speedtest.cn 浏览器自动化实验结果，非官方 API。[/dim]")
 
 
@@ -877,7 +886,7 @@ def validate_server_json_url(server_json_url: str) -> bool:
 
 def validate_local_json_path(local_json_path: str) -> bool:
     """Validate a LibreSpeed local-json file path."""
-    path = Path(local_json_path).expanduser()
+    path = Path(os.path.expanduser(local_json_path))
     if not path.exists() or not path.is_file():
         console.print("[yellow]文件不存在。[/yellow]")
         return False

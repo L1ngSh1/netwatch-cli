@@ -37,6 +37,7 @@ def selection(monkeypatch):
     monkeypatch.setattr(ui, "_print_speedtest_result", printer)
     monkeypatch.setattr(ui.Prompt, "ask", lambda *a, **kw: "auto")
     monkeypatch.setattr(ui.Confirm, "ask", lambda *a, **kw: False)
+    monkeypatch.setattr(runner, "LAST_SUCCESSFUL_SPEEDTEST_RESULT", None)
     return SimpleNamespace(out=out, official=official, python=python, official_list=official_list,
                            python_list=python_list, execute=execute, interface=interface, probe=probe, printer=printer)
 
@@ -133,6 +134,29 @@ def test_auto_candidates_continue_after_failure_and_choose_best(selection):
     ui.run_keyword_speedtest("Guangzhou")
     assert selection.execute.call_count == 3
     assert selection.printer.call_args.args[0].server_id == "3"
+
+
+def test_saving_after_auto_selection_keeps_the_recommended_server(selection, monkeypatch):
+    speeds = {"1": 900, "2": 300, "3": 20}
+    monkeypatch.setattr(ui, "run_speedtest_with_backend", runner.run_speedtest_with_backend)
+    monkeypatch.setattr(
+        runner.ookla_cli, "run_speedtest",
+        lambda server_id=None, interface=None: SpeedtestResult(
+            "official-ookla-cli", server_id=server_id, download_mbps=speeds[server_id]),
+    )
+    ui.run_keyword_speedtest("Guangzhou")
+    assert selection.printer.call_args.args[0].server_id == "1"
+    assert runner.get_last_successful_speedtest_result().server_id == "1"
+    ui.show_save_last_speedtest_server()
+    assert ui.get_preferred_speedtest()["server_id"] == "1"
+
+
+def test_failed_auto_selection_keeps_the_previous_successful_result(selection, monkeypatch):
+    previous = SpeedtestResult("official-ookla-cli", server_id="77", download_mbps=500)
+    monkeypatch.setattr(runner, "LAST_SUCCESSFUL_SPEEDTEST_RESULT", previous)
+    selection.execute.return_value = SpeedtestResult("official-ookla-cli", error="synthetic failure")
+    ui.run_keyword_speedtest("Guangzhou")
+    assert runner.get_last_successful_speedtest_result() is previous
 
 
 def test_all_failed_candidates_do_not_publish_a_result(selection):

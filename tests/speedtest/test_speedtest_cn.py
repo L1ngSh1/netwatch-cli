@@ -1,5 +1,6 @@
 import io
 
+import pytest
 from rich.console import Console
 
 from netwatch.speedtest.speedtest_cn import SpeedtestCnResult, is_valid_speedtest_cn_label, parse_speedtest_cn_text
@@ -182,6 +183,20 @@ def test_speedtest_cn_label_validator_rejects_ui_noise() -> None:
     assert is_valid_speedtest_cn_label("Guangzhou")
 
 
+@pytest.mark.parametrize("printer", ["print_main_speedtest_cn_result", "print_speedtest_cn_browser_result"])
+def test_speedtest_cn_printers_show_the_result_and_its_warning(monkeypatch, printer) -> None:
+    from netwatch.cli_modules import speedtest as cli_mod
+
+    monkeypatch.setattr(cli_mod, "console", Console(file=io.StringIO(), width=200))
+    result = SpeedtestCnResult(download_mbps=930, upload_mbps=98, ping_ms=7, warning="读数未完全确认")
+
+    getattr(cli_mod, printer)(result)
+
+    output = cli_mod.console.file.getvalue()
+    assert "930.00 Mbps" in output
+    assert "读数未完全确认" in output
+
+
 def test_speedtest_cn_cli_label_fallback_filters_ui_noise() -> None:
     from netwatch.cli_modules.speedtest import format_speedtest_cn_label
 
@@ -214,6 +229,106 @@ Ping 8 ms
     assert result.upload_mbps == 40
     assert result.download_MBps == 10
     assert result.upload_MBps == 5
+
+
+@pytest.mark.parametrize(
+    ("download_text", "expected_mbps"),
+    [
+        ("下载 100 Mb/s", 100),
+        ("下载 100 mb/s", 100),
+        ("下载 100 MBPS", 100),
+        ("下载 12.5 MB/s", 100),
+        ("下载 12.5 MB / s", 100),
+        ("下载 12.5 MBps", 100),
+        ("下载 1.2 Gbps", 1200),
+        ("下载 500 Kbps", 0.5),
+        ("下载 95.3Mbps", 95.3),
+        ("下载 12.5MB/s", 100),
+        ("下载\n12.5\nMB/s", 100),
+        ("下载\nMB/s\n12.5", 100),
+        ("下载(MB/s)\n12.5", 100),
+        ("下载(MB/s) 12.5", 100),
+        ("下载\nMB/s 12.5", 100),
+        # The unit attached to the value wins over an alternative shown beside it.
+        ("下载 100 Mbps (12.5 MB/s)", 100),
+        ("下载 12.5 MB/s (100 Mbps)", 100),
+        ("下载\n100", 100),
+    ],
+)
+def test_parse_speedtest_cn_bandwidth_units(download_text, expected_mbps) -> None:
+    result = parse_speedtest_cn_text(f"{download_text}\n上传 5 Mbps\nPing 7 ms")
+
+    assert result.error is None
+    assert result.download_mbps == pytest.approx(expected_mbps)
+    assert result.upload_mbps == 5
+
+
+def test_parse_speedtest_cn_latency_without_space_before_unit() -> None:
+    result = parse_speedtest_cn_text("下载 100 Mbps\n上传 5 Mbps\nPing 7ms\n抖动 1.5ms")
+
+    assert result.error is None
+    assert (result.ping_ms, result.jitter_ms) == (7, 1.5)
+
+
+def test_parse_speedtest_cn_does_not_borrow_the_next_metric_unit() -> None:
+    result = parse_speedtest_cn_text("下载\n100\n上传 MB/s\n5\nPing 7 ms")
+
+    assert result.download_mbps == 100
+    assert result.upload_mbps == 40
+
+
+MEASURED = "下载\n930\nMbps\n上传\n98\nMbps\nPing\n7\nms"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        f"下载时延 15ms\n上传时延 20ms\n{MEASURED}",
+        f"下载时延 15 ms\n{MEASURED}",
+        f"下载延迟\n15ms\n{MEASURED}",
+        f"下载延迟\n15\nms\n{MEASURED}",
+        f"Ping 下载 15ms\n{MEASURED}",
+        f"Download Latency 15 ms\n{MEASURED}",
+        f"Ping\n7\nms\n下载\n15\nms\n上传\n20ms\n{MEASURED}",
+    ],
+)
+def test_parse_speedtest_cn_latency_is_never_a_speed(text) -> None:
+    result = parse_speedtest_cn_text(text)
+
+    assert result.error is None
+    assert (result.download_mbps, result.upload_mbps, result.ping_ms) == (930, 98, 7)
+
+
+def test_parse_speedtest_cn_label_unit_wins_over_a_unit_line_below() -> None:
+    result = parse_speedtest_cn_text("下载/Mbps\n717.68\nMB/s\n上传/Mbps\n64.2\nMB/s\n时延/ms\n8")
+
+    assert (result.download_mbps, result.upload_mbps, result.ping_ms) == (717.68, 64.2, 8)
+
+
+@pytest.mark.parametrize(
+    "advert",
+    ["下载 500Mbps 套餐", "下载 500 Mbps 上传 50 Mbps 宽带套餐", "下载APP\n2024", "上传 50Mbps 起"],
+)
+def test_parse_speedtest_cn_descriptive_text_is_not_a_measurement(advert) -> None:
+    result = parse_speedtest_cn_text(f"{advert}\n{MEASURED}")
+
+    assert result.error is None
+    assert (result.download_mbps, result.upload_mbps, result.ping_ms) == (930, 98, 7)
+
+
+def test_parse_speedtest_cn_advert_does_not_fill_in_for_a_pending_measurement() -> None:
+    result = parse_speedtest_cn_text("下载 500Mbps 上传 50Mbps 套餐\nPing\n7\nms\n下载\n--\nMbps\n上传\n--\nMbps")
+
+    assert result.download_mbps is None
+    assert result.upload_mbps is None
+    assert result.error is not None
+
+
+def test_parse_speedtest_cn_remark_beside_the_only_value_is_still_read() -> None:
+    result = parse_speedtest_cn_text("下载速度 930 Mbps 优秀\n上传速度 98 Mbps 良好\n网络延迟 7 ms")
+
+    assert result.error is None
+    assert (result.download_mbps, result.upload_mbps, result.ping_ms) == (930, 98, 7)
 
 
 def test_build_advanced_menu_contains_general_diagnosis_entry() -> None:
