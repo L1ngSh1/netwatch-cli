@@ -1514,3 +1514,45 @@ def test_network_info_exit_failure_no_traceback(monkeypatch) -> None:
     output = buf.getvalue()
     assert "未能获取当前公网出口信息" in output
     assert "Traceback" not in output
+
+
+@pytest.mark.parametrize("empty", [None, [], "", 0])
+def test_ookla_empty_sections_are_missing_measurements(empty) -> None:
+    result = parse_ookla_result(
+        {"download": empty, "upload": empty, "ping": empty, "server": empty, "interface": empty}
+    )
+
+    assert result.error is None
+    assert result.download_mbps is None
+    assert result.upload_mbps is None
+    assert result.ping_ms is None
+    assert result.server_id is None
+
+
+def test_ookla_empty_download_keeps_other_measurements() -> None:
+    result = parse_ookla_result({"download": None, "upload": {"bandwidth": 1_250_000}, "ping": {"latency": 8}})
+
+    assert result.download_mbps is None
+    assert result.upload_mbps == 10
+    assert result.ping_ms == 8
+
+
+@pytest.mark.parametrize("stdout", ["null", "[]", "1", '"text"'])
+def test_ookla_unexpected_json_is_reported_as_error(monkeypatch, stdout) -> None:
+    monkeypatch.setattr(ookla_cli, "find_ookla_speedtest_binary", lambda: ookla_cli.OoklaBinaryInfo("speedtest", "Ookla"))
+    monkeypatch.setattr(ookla_cli, "run_command", lambda command: subprocess.CompletedProcess(command, 0, stdout, ""))
+
+    result = ookla_cli.run_speedtest()
+
+    assert result.error
+    assert result.download_mbps is None
+
+
+def test_ookla_server_list_skips_empty_entries(monkeypatch) -> None:
+    monkeypatch.setattr(ookla_cli, "find_ookla_speedtest_binary", lambda: ookla_cli.OoklaBinaryInfo("speedtest", "Ookla"))
+    monkeypatch.setattr(
+        ookla_cli, "run_command",
+        lambda command: subprocess.CompletedProcess(command, 0, '{"servers": [null, {"id": 1}]}', ""),
+    )
+
+    assert ookla_cli.list_servers() == [{"id": 1}]

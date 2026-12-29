@@ -1,5 +1,7 @@
 import subprocess
 
+import pytest
+
 from netwatch.network.proxy_probe import parse_ipinfo_json, probe_exit_ip
 from netwatch.network import proxy_probe
 
@@ -28,3 +30,11 @@ def test_probe_exit_ip_network_failure_returns_error(monkeypatch) -> None:
 
     assert info.error
     assert info.ip is None
+
+
+@pytest.mark.parametrize("text", ["null", "[]", '"blocked"', "1"])
+def test_unexpected_exit_ip_payload_returns_error(text) -> None:
+    info = parse_ipinfo_json(text)
+
+    assert info.ip is None
+    assert info.error

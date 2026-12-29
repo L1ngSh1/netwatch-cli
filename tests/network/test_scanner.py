@@ -1,5 +1,8 @@
 import ipaddress
+import time
 import unittest
+
+import pytest
 
 import netwatch.network.scanner as scanner
 from netwatch.network.scanner import normalize_mac_address, parse_arp_output
@@ -103,6 +106,26 @@ class ArpParsingTest(unittest.TestCase):
             scanner.subprocess.run = original_run
 
         self.assertEqual(commands, [["fake-ping", "192.168.31.1", "2"]])
+
+
+def test_cancelled_scan_does_not_ping_the_remaining_hosts(monkeypatch) -> None:
+    pinged: list[str] = []
+
+    def fake_ping(host: str) -> bool:
+        pinged.append(host)
+        time.sleep(0.05)
+        return False
+
+    def interrupted(futures):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(scanner, "ping_host", fake_ping)
+    monkeypatch.setattr(scanner, "as_completed", interrupted)
+
+    with pytest.raises(KeyboardInterrupt):
+        scanner.scan_network(ipaddress.ip_network("192.168.31.0/24"), workers=2)
+
+    assert len(pinged) < 20
 
 
 class ScanNetworkArpRefreshTest(unittest.TestCase):

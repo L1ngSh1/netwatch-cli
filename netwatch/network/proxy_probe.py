@@ -59,6 +59,8 @@ def parse_ipinfo_json(text: str) -> ExitIPInfo:
 
 def parse_ipinfo_payload(payload: dict) -> ExitIPInfo:
     """Parse ipinfo.io payload."""
+    if not isinstance(payload, dict):
+        return ExitIPInfo(None, None, None, None, None, error="出口 IP 服务返回了无法识别的数据。")
     return ExitIPInfo(
         ip=payload.get("ip"),
         city=payload.get("city"),

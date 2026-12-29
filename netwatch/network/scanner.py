@@ -157,11 +157,16 @@ def scan_network(
 
     with ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {executor.submit(ping_host, host): host for host in hosts}
-        for future in as_completed(futures):
-            host = futures[future]
-            is_online = future.result()
-            if is_online:
-                online_hosts.append(host)
+        try:
+            for future in as_completed(futures):
+                host = futures[future]
+                is_online = future.result()
+                if is_online:
+                    online_hosts.append(host)
+        except KeyboardInterrupt:
+            # Leaving the "with" block waits for every queued ping unless they are cancelled.
+            executor.shutdown(wait=False, cancel_futures=True)
+            raise
 
     arp_table = get_arp_table()
     results = []

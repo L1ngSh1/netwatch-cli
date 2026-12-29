@@ -130,6 +130,98 @@ def test_timeout_returns_error(allow_localhost, monkeypatch) -> None:
     assert "超时" in result.error
 
 
+def _connect_to(url: str):
+    import socket
+    from urllib.parse import urlparse
+
+    return socket.create_connection(("127.0.0.1", urlparse(url).port), timeout=5)
+
+
+@pytest.mark.parametrize("sent", [
+    b"",
+    b"GET / HT",
+    b"POST /location HTTP/1.1\r\nContent-Length: 500\r\n\r\n{",
+])
+def test_stalled_connection_does_not_outlast_timeout(allow_localhost, monkeypatch, sent) -> None:
+    """Browsers open spare connections; one that never finishes a request must not block."""
+    import time
+
+    clients = []
+
+    def fake_open(url: str) -> None:
+        clients.append(_connect_to(url))
+        clients[0].sendall(sent)
+
+    monkeypatch.setattr("webbrowser.open", fake_open)
+    # Without the fix the call never returns: release it after 5 s so the test can fail.
+    release = threading.Timer(5, lambda: clients[0].close())
+    release.start()
+    started = time.monotonic()
+    try:
+        result = run_browser_geolocation(timeout_seconds=1)
+        elapsed = time.monotonic() - started
+    finally:
+        release.cancel()
+        release.join()
+        clients[0].close()
+
+    assert "超时" in result.error
+    assert elapsed < 4
+
+
+def test_malformed_location_is_rejected_and_waiting_continues(allow_localhost, monkeypatch, capfd) -> None:
+    """A broken POST gets 400 without a traceback, and a later valid one still counts."""
+    import http.client
+    from urllib.parse import urlparse
+
+    answers = []
+
+    def fake_open(url: str) -> None:
+        good = json.dumps({"latitude": 1.0, "longitude": 2.0, "accuracy": 3.0})
+        for body in ("{", "null", "{}", good):
+            conn = http.client.HTTPConnection("127.0.0.1", urlparse(url).port, timeout=3)
+            conn.request("POST", "/location", body)
+            answers.append(conn.getresponse().status)
+            conn.close()
+
+    monkeypatch.setattr("webbrowser.open", fake_open)
+
+    result = run_browser_geolocation(timeout_seconds=5)
+
+    assert answers == [400, 400, 400, 200]
+    assert result.latitude == 1.0
+    assert "Traceback" not in capfd.readouterr().err
+
+
+def test_location_is_received_beside_a_stalled_connection(allow_localhost, monkeypatch) -> None:
+    """A spare connection opened first must not keep the page's own request waiting."""
+    import http.client
+    from urllib.parse import urlparse
+
+    clients = []
+    answers = []
+
+    def fake_open(url: str) -> None:
+        clients.append(_connect_to(url))
+        conn = http.client.HTTPConnection("127.0.0.1", urlparse(url).port, timeout=3)
+        try:
+            conn.request("POST", "/location", json.dumps({"latitude": 1.0, "longitude": 2.0, "accuracy": 3.0}))
+            answers.append(conn.getresponse().status)
+        except TimeoutError:
+            pass  # reported by the assertion below
+        finally:
+            conn.close()
+            clients[0].close()
+
+    monkeypatch.setattr("webbrowser.open", fake_open)
+
+    result = run_browser_geolocation(timeout_seconds=5)
+
+    assert answers == [200]
+    assert result.error is None
+    assert (result.latitude, result.longitude) == (1.0, 2.0)
+
+
 def test_webbrowser_open_called_with_localhost(allow_localhost, monkeypatch) -> None:
     """run_browser_geolocation must call webbrowser.open with a 127.0.0.1 URL."""
     opened_urls = []
