@@ -52,7 +52,7 @@ from netwatch.speedtest.runner import (
     show_backend_info,
     summarize_speedtest_raw,
 )
-from netwatch.cli_modules.common import console
+from netwatch.cli_modules.common import console, returns_to_main_menu
 
 SPEEDTEST_STATUS_MESSAGES = (
     "正在调用测速后端，请稍候...",
@@ -265,6 +265,7 @@ def is_speedtest_result_suspicious(result: SpeedtestResult) -> bool:
     return (result.download_mbps or 0) <= 0 or (result.upload_mbps or 0) <= 0 or (result.ping_ms or 0) <= 0
 
 
+@returns_to_main_menu
 def show_proxy_exit_speedtest() -> None:
     """Show current CLI exit IP and run best speedtest (simplified, optional detailed)."""
     info = probe_exit_ip()

@@ -21,6 +21,14 @@ def test_config_read_write(tmp_path: Path) -> None:
     assert load_config(path) == {"hello": "world"}
 
 
+def test_config_that_is_not_utf8_is_treated_as_invalid(tmp_path: Path) -> None:
+    path = tmp_path / "config.json"
+    path.write_bytes('{"preferred_speedtest": {"server_name": "广州"}}'.encode("gbk"))
+
+    assert load_config(path) == {}
+    assert get_preferred_speedtest(path) is None
+
+
 def test_save_preferred_server(tmp_path: Path) -> None:
     path = tmp_path / "config.json"
     result = SpeedtestResult(

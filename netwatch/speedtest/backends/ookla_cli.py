@@ -120,12 +120,9 @@ def list_servers() -> list[dict]:
     except json.JSONDecodeError:
         return parse_text_servers(completed.stdout)
 
-    if isinstance(payload, list):
-        return payload
-    if isinstance(payload, dict):
-        servers = payload.get("servers")
-        if isinstance(servers, list):
-            return servers
+    servers = payload.get("servers") if isinstance(payload, dict) else payload
+    if isinstance(servers, list):
+        return [server for server in servers if isinstance(server, dict)]
     return [{"error": "当前后端无法获取服务器列表。"}]
 
 
@@ -162,6 +159,8 @@ def run_command(command: list[str]) -> subprocess.CompletedProcess[str] | Speedt
 
 def parse_ookla_result(payload: dict[str, Any]) -> SpeedtestResult:
     """Parse official Ookla CLI JSON result."""
+    if not isinstance(payload, dict):
+        return SpeedtestResult(backend=BACKEND_NAME, error="Ookla CLI 返回了无法识别的结果。")
     payload_error = payload.get("error")
     if payload_error:
         return SpeedtestResult(
@@ -170,8 +169,8 @@ def parse_ookla_result(payload: dict[str, Any]) -> SpeedtestResult:
             error=friendly_ookla_error(str(payload_error)) or str(payload_error),
         )
 
-    download_bandwidth = optional_float(payload.get("download", {}).get("bandwidth"))
-    upload_bandwidth = optional_float(payload.get("upload", {}).get("bandwidth"))
+    download_bandwidth = optional_float((payload.get("download") or {}).get("bandwidth"))
+    upload_bandwidth = optional_float((payload.get("upload") or {}).get("bandwidth"))
     server = payload.get("server") or {}
     ping = payload.get("ping") or {}
 

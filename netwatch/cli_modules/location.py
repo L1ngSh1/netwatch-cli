@@ -13,7 +13,7 @@ from netwatch.network.info import (
 )
 from netwatch.network.proxy_probe import probe_exit_ip
 from netwatch.network.router import get_default_gateway
-from netwatch.cli_modules.common import console
+from netwatch.cli_modules.common import console, returns_to_main_menu
 
 
 def run_precise_location_report(*args, **kwargs):
@@ -24,6 +24,7 @@ def run_precise_location_report(*args, **kwargs):
     return _default_run_precise_location_report(*args, **kwargs)
 
 
+@returns_to_main_menu
 def show_network_info() -> None:
     """Display local network info and public exit location, with optional full interface list."""
     # 1. Local network info

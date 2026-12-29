@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from rich.markup import escape
 from rich.panel import Panel
 from rich.prompt import Confirm, IntPrompt, Prompt
 from rich.table import Table
+from rich.text import Text
 
 from netwatch.network.info import NetworkCandidate, get_lan_scan_candidates
 from netwatch.network.router import (
@@ -15,7 +17,7 @@ from netwatch.network.router import (
     scan_results_to_network_devices,
 )
 from netwatch.network.scanner import scan_network
-from netwatch.cli_modules.common import console
+from netwatch.cli_modules.common import console, returns_to_main_menu
 from netwatch.cli_modules.router import prompt_and_fetch_xiaomi_router_devices
 
 LAST_SCAN_DEVICES: list[NetworkDevice] = []
@@ -29,7 +31,7 @@ def run_lan_scan() -> list[NetworkDevice] | None:
         return None
 
     network = candidate.network
-    console.print(f"[bold]当前选择的网卡名称：[/bold]{candidate.name}")
+    console.print(f"[bold]当前选择的网卡名称：[/bold]{escape(candidate.name)}")
     console.print(f"[bold]当前 IP：[/bold]{candidate.ipv4}")
     console.print(f"[bold]推测扫描网段：[/bold]{network}")
 
@@ -52,6 +54,7 @@ def run_lan_scan() -> list[NetworkDevice] | None:
     return LAST_SCAN_DEVICES
 
 
+@returns_to_main_menu
 def show_lan_discovery_menu() -> None:
     """Run LAN device discovery submenu."""
     while True:
@@ -132,7 +135,7 @@ def choose_lan_scan_candidate() -> NetworkCandidate | None:
     table.add_column("推测网段")
 
     for index, candidate in enumerate(candidates, start=1):
-        table.add_row(str(index), candidate.name, candidate.ipv4, str(candidate.network))
+        table.add_row(str(index), Text(candidate.name), candidate.ipv4, str(candidate.network))
 
     console.print(table)
     choice = IntPrompt.ask("请输入网卡编号", choices=[str(i) for i in range(1, len(candidates) + 1)])
@@ -160,7 +163,9 @@ def print_network_devices(devices: list[NetworkDevice], *, title: str, debug: bo
         row = [device.name, device.ip, device.mac, device.source, device.status]
         if debug:
             row.extend([device.hostname, device.router_name, device.connect_type])
-        table.add_row(*row)
+        # Names come from other devices: Text shows them as is, a str would be parsed as markup
+        # and emoji codes (":ab:" in a MAC address is one).
+        table.add_row(*(Text(value) for value in row))
     console.print(table)
 
 

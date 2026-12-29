@@ -29,7 +29,7 @@ def load_config(path: Path | None = None) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(config_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):  # ValueError: not UTF-8, or not JSON
         return {}
     return data if isinstance(data, dict) else {}
 

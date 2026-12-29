@@ -11,7 +11,7 @@ import json
 import threading
 import webbrowser
 from dataclasses import dataclass
-from http.server import HTTPServer, BaseHTTPRequestHandler
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 
 
@@ -218,6 +218,9 @@ def _make_handler(shared_state: list) -> type[BaseHTTPRequestHandler]:
     class _LocationHandler(BaseHTTPRequestHandler):  # type: ignore[misc]
         """HTTP handler for the temporary geolocation server."""
 
+        # Drop connections that never finish a request.
+        timeout = 60
+
         # Silence default logging
         def log_message(self, _format: str, *args: Any) -> None:
             pass
@@ -233,35 +236,41 @@ def _make_handler(shared_state: list) -> type[BaseHTTPRequestHandler]:
                 self.end_headers()
 
         def do_POST(self) -> None:
-            content_length = int(self.headers.get("Content-Length", "0"))
-            body = self.rfile.read(content_length).decode("utf-8")
-
-            if self.path == "/location":
-                payload = json.loads(body)
-                shared_state[0] = DeviceLocationResult(
-                    latitude=payload["latitude"],
-                    longitude=payload["longitude"],
-                    accuracy_m=payload["accuracy"],
-                    altitude=payload.get("altitude"),
-                    altitude_accuracy=payload.get("altitudeAccuracy"),
-                    heading=payload.get("heading"),
-                    speed=payload.get("speed"),
-                    timestamp=payload.get("timestamp"),
-                )
-                shared_state[1].set()
-                self._respond_ok("定位已接收，可以关闭此页面。")
-            elif self.path == "/error":
-                payload = json.loads(body)
-                code = payload.get("code", "unknown")
-                message = payload.get("message", "未知错误")
-                shared_state[0] = DeviceLocationResult(
-                    error=f"浏览器定位失败 (code={code}): {message}"
-                )
-                shared_state[1].set()
-                self._respond_ok("定位失败，可以关闭此页面。")
-            else:
+            if self.path not in ("/location", "/error"):
                 self.send_response(404)
                 self.end_headers()
+                return
+            try:
+                payload = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))))
+                if self.path == "/location":
+                    result = DeviceLocationResult(
+                        latitude=payload["latitude"],
+                        longitude=payload["longitude"],
+                        accuracy_m=payload["accuracy"],
+                        altitude=payload.get("altitude"),
+                        altitude_accuracy=payload.get("altitudeAccuracy"),
+                        heading=payload.get("heading"),
+                        speed=payload.get("speed"),
+                        timestamp=payload.get("timestamp"),
+                    )
+                    reply = "定位已接收，可以关闭此页面。"
+                else:
+                    code = payload.get("code", "unknown")
+                    message = payload.get("message", "未知错误")
+                    result = DeviceLocationResult(error=f"浏览器定位失败 (code={code}): {message}")
+                    reply = "定位失败，可以关闭此页面。"
+            except (AttributeError, KeyError, TypeError, ValueError):
+                # Cut off or malformed: keep waiting for a complete one.
+                self.send_response(400)
+                self.end_headers()
+                return
+
+            shared_state[0] = result
+            try:
+                self._respond_ok(reply)
+            finally:
+                # Last, so the page has its answer before the command moves on.
+                shared_state[1].set()
 
         def _respond_ok(self, text: str) -> None:
             self.send_response(200)
@@ -282,7 +291,9 @@ def run_browser_geolocation(timeout_seconds: int = 60) -> DeviceLocationResult:
     shared_state: list = [None, event]  # [result, event]
 
     handler_class = _make_handler(shared_state)
-    server = HTTPServer(("127.0.0.1", 0), handler_class)
+    # One thread per connection: browsers also open spare connections that send nothing, and on
+    # a single thread each of those would block the page's own request and server.shutdown().
+    server = ThreadingHTTPServer(("127.0.0.1", 0), handler_class)
     port = server.server_address[1]
     url = f"http://127.0.0.1:{port}/"
 
