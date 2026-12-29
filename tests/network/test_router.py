@@ -1,3 +1,6 @@
+import pytest
+import requests
+
 from netwatch.network.router import (
     NetworkDevice,
     RouterDevice,
@@ -71,6 +74,46 @@ def test_extract_xiaomi_stok() -> None:
     assert extract_xiaomi_stok("http://192.168.31.1/cgi-bin/luci/;stok=abc/web/home#router") == "abc"
     assert extract_xiaomi_stok("http://192.168.31.1/cgi-bin/luci/;stok=abc/api/misystem/status") == "abc"
     assert extract_xiaomi_stok("http://192.168.31.1/cgi-bin/luci/web/home") is None
+
+
+@pytest.mark.parametrize("token", ["SECRETSTOK1234567890", "密SECRETSTOK 123"])
+def test_router_connection_error_never_contains_the_token(monkeypatch, token) -> None:
+    def refuse(url, **kwargs):
+        # requests quotes the URL, so the token may not appear in its original form.
+        path = requests.Request("GET", url).prepare().path_url
+        raise requests.exceptions.ConnectionError(f"Max retries exceeded with url: {path} (Connection refused)")
+
+    monkeypatch.setattr(router.requests, "get", refuse)
+
+    with pytest.raises(router.RouterApiError) as caught:
+        router.fetch_xiaomi_device_list("192.168.31.1", token)
+
+    message = str(caught.value)
+    assert "SECRETSTOK" not in message
+    assert ";stok=***/api/misystem/devicelist" in message
+    assert "Connection refused" in message
+    assert caught.value.__suppress_context__  # A traceback must not print the original URL either.
+
+
+def test_router_reported_error_never_contains_the_token(monkeypatch) -> None:
+    payload = {"code": 1, "msg": "bad request: /cgi-bin/luci/;stok=SECRETSTOK/api"}
+    monkeypatch.setattr(router, "_fetch_xiaomi_json", lambda *args, **kwargs: payload)
+
+    with pytest.raises(router.RouterApiError) as caught:
+        router.fetch_xiaomi_device_list("192.168.31.1", "SECRETSTOK")
+
+    assert "SECRETSTOK" not in str(caught.value)
+
+
+def test_missing_stok_guidance_masks_tokens_in_other_url_forms(capsys) -> None:
+    from netwatch.cli_modules import router as cli
+
+    for url in ("http://192.168.31.1/?stok=SECRETSTOK&x=1", "http://192.168.31.1/%3Bstok%3DSECRETSTOK/web"):
+        cli.print_missing_stok_guidance(url)
+
+    output = capsys.readouterr().out
+    assert "SECRETSTOK" not in output
+    assert "192.168.31.1" in output
 
 
 def test_extract_xiaomi_redmi_stok_url_still_works() -> None:

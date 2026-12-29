@@ -15,6 +15,7 @@ from netwatch.network.router import (
     get_lan_router_gateway,
     is_virtual_gateway,
     mask_stok,
+    redact_stok,
 )
 from netwatch.cli_modules.common import console
 
@@ -143,7 +144,7 @@ def print_missing_stok_guidance(pasted_url: str) -> None:
     console.print("[red]未检测到 ;stok= token。[/red]")
     console.print("[yellow]该同步方式仅适用于小米/Redmi 路由器登录后的 URL，例如：[/yellow]")
     console.print("[dim]http://192.168.31.1/cgi-bin/luci/;stok=xxxx/web/home[/dim]")
-    console.print(f"[dim]你当前粘贴的 URL：{pasted_url or '-'}[/dim]")
+    console.print(f"[dim]你当前粘贴的 URL：{redact_stok(pasted_url) or '-'}[/dim]")
     console.print("[yellow]你当前粘贴的 URL 看起来可能是普通 LuCI/OpenWrt/厂商后台。[/yellow]")
     console.print("[yellow]请返回并选择：通用 LuCI/OpenWrt 后台（暂不支持自动同步）[/yellow]")
     console.print("[yellow]或使用：快速扫描：Ping + ARP。[/yellow]")

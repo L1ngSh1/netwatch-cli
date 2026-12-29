@@ -129,6 +129,11 @@ def mask_stok(stok: str) -> str:
     return f"{stok[:4]}...{stok[-4:]}"
 
 
+def redact_stok(text: str) -> str:
+    """Remove stok values from text that may quote a router URL, encoded or not."""
+    return re.sub(r"(stok(?:=|%3D))[^/?#&\s]+", r"\1***", text, flags=re.IGNORECASE)
+
+
 def fetch_xiaomi_device_list(router_ip: str, stok: str) -> list[RouterDevice]:
     """Fetch and normalize Xiaomi router device list data."""
     first_error: RouterApiError | None = None
@@ -150,7 +155,7 @@ def fetch_xiaomi_device_list(router_ip: str, stok: str) -> list[RouterDevice]:
     if code == 401:
         raise RouterApiError("token 无效或已过期，请重新登录路由器后台并复制登录后的 URL。")
     if code not in (None, 0):
-        raise RouterApiError(str(payload.get("msg") or f"路由器 API 返回 code={code}"))
+        raise RouterApiError(redact_stok(str(payload.get("msg") or f"路由器 API 返回 code={code}")))
 
     raw_devices = extract_device_records(payload)
     devices = [device for raw in raw_devices if (device := normalize_xiaomi_device(raw)) is not None]
@@ -164,7 +169,8 @@ def _fetch_xiaomi_json(router_ip: str, stok: str, *, mlo: bool) -> dict[str, Any
         response = requests.get(url, timeout=5)
         return response.json()
     except requests.exceptions.RequestException as exc:
-        raise RouterApiError(f"无法连接路由器 API：{exc}") from exc
+        # requests errors quote the full URL; drop the chained exception for the same reason.
+        raise RouterApiError(redact_stok(f"无法连接路由器 API：{exc}")) from None
     except ValueError as exc:
         raise RouterApiError("路由器 API 返回的不是有效 JSON。") from exc
 
